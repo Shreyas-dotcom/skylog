@@ -5,6 +5,9 @@ import { findAirline } from './airports.js';
 export const SEAT_TYPES = { 0: '', 1: 'Window', 2: 'Middle', 3: 'Aisle', 4: 'Pilot seat', 5: 'Crew seat' };
 export const CLASSES = { 0: '', 1: 'Economy', 2: 'Business', 3: 'First', 4: 'Economy+', 5: 'Private' };
 export const REASONS = { 0: '', 1: 'Leisure', 2: 'Business', 3: 'Crew', 4: 'Other' };
+// Flights you were booked on but didn't fly. They stay in the log (flight number, route, date) but
+// count toward no totals. A flown flight has no status at all.
+export const STATUSES = { '': 'Flown', canceled: 'Canceled', deplaned: 'Deplaned' };
 
 const HEADER = ['Date', 'Flight number', 'From', 'To', 'Dep time', 'Arr time', 'Duration', 'Airline', 'Aircraft',
   'Registration', 'Seat number', 'Seat type', 'Flight class', 'Flight reason', 'Note',
@@ -78,9 +81,17 @@ export function newId() {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 }
 
-export function flightKey(f) {
-  return [f.date, (f.flightNumber || '').toUpperCase(), f.from, f.to].join('|');
-}
+// Date, number and route. flightKey adds the status, so being deplaned and then flying the same
+// flight later that day (after a plane swap, say) are two entries, not a duplicate. Imports match on
+// baseKey instead, so an old backup can't bring back a flown copy of a flight since marked canceled.
+export const baseKey = f => [f.date, (f.flightNumber || '').toUpperCase(), f.from, f.to].join('|');
+export const flightKey = f => baseKey(f) + (f.status ? '|' + f.status : '');
+
+// The FR24 CSV has no status column, so a flight that didn't happen is marked at the start of its
+// note ("[Canceled] …"), which a re-import turns back into the status. (myFlightradar24 itself will
+// count those rows as flights.)
+const STATUS_MARK = /^\[(canceled|deplaned)\]\s*/i;
+const noteWithStatus = f => f.status && STATUSES[f.status] ? `[${STATUSES[f.status]}]${f.note ? ' ' + f.note : ''}` : f.note;
 
 export function fromFR24CSV(text) {
   const rows = parseCSV(text);
@@ -98,6 +109,7 @@ export function fromFR24CSV(text) {
     for (const a of [from, to]) if (a.iata) airportsSeen[a.iata] = a;
     const al = parseAirline(get(r, 'Airline'));
     const ac = parseAircraft(get(r, 'Aircraft'));
+    const note = get(r, 'Note'), mark = note.match(STATUS_MARK);
     return {
       id: newId(),
       date: get(r, 'Date'),
@@ -114,7 +126,8 @@ export function fromFR24CSV(text) {
       seatType: +get(r, 'Seat type') || 0,
       cls: +get(r, 'Flight class') || 0,
       reason: +get(r, 'Flight reason') || 0,
-      note: get(r, 'Note'),
+      note: note.replace(STATUS_MARK, ''),
+      ...(mark ? { status: mark[1].toLowerCase() } : {}),
     };
   }).filter(f => /^\d{4}-\d{2}-\d{2}$/.test(f.date) && f.from && f.to);
   return { flights, airportsSeen };
@@ -135,7 +148,7 @@ export function toFR24CSV(flights, apInfo) {
       f.depTime ? f.depTime + ':00' : '', f.arrTime ? f.arrTime + ':00' : '', minutesToHms(f.duration),
       f.airline || f.airlineIata ? `${f.airline} (${f.airlineIata || ''}/${f.airlineIcao || ''})` : '',
       f.aircraft || f.aircraftCode ? `${f.aircraft} (${f.aircraftCode || ''})` : '',
-      f.registration, f.seat, f.seatType || '', f.cls || '', f.reason || '', f.note, '', '', '', '',
+      f.registration, f.seat, f.seatType || '', f.cls || '', f.reason || '', noteWithStatus(f), '', '', '', '',
     ].map(q).join(','));
   }
   return lines.join('\n') + '\n';

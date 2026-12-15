@@ -101,8 +101,9 @@
       <div class="dlg-body">
         <div class="form-grid">
           <div class="field"><label for="f-date">Date</label><input id="f-date" name="date" type="date" required></div>
-          <div class="field"><label for="f-num">Flight number</label><input id="f-num" name="flightNumber" placeholder="BA117"></div>
-          <div class="field"><label for="f-reg">Registration</label><input id="f-reg" name="registration" placeholder="G-XLEA"></div>
+          <div class="field w1"><label for="f-num">Flight number</label><input id="f-num" name="flightNumber" placeholder="BA117"></div>
+          <div class="field w1"><label for="f-reg">Registration</label><input id="f-reg" name="registration" placeholder="G-XLEA"></div>
+          <div class="field"><label for="f-status">Status</label><select id="f-status" name="status"></select><div class="hint" id="h-status"></div></div>
           <div class="field w3"><label for="f-from">From</label><input id="f-from" name="from" list="dl-airports" placeholder="Code or city" required><div class="hint" id="h-from"></div></div>
           <div class="field w3"><label for="f-to">To</label><input id="f-to" name="to" list="dl-airports" placeholder="Code or city" required><div class="hint" id="h-to"></div></div>
           <div class="field"><label for="f-dep">Departure (local)</label><input id="f-dep" name="depTime" type="time"></div>
@@ -114,7 +115,7 @@
           <div class="field w1"><label for="f-seattype">Seat type</label><select id="f-seattype" name="seatType"></select></div>
           <div class="field w1"><label for="f-cls">Class</label><select id="f-cls" name="cls"></select></div>
           <div class="field w1"><label for="f-reason">Reason</label><select id="f-reason" name="reason"></select></div>
-          <div class="field"><label for="f-note">Note</label><input id="f-note" name="note" placeholder="Livery, diversion…"></div>
+          <div class="field"><label for="f-note">Note</label><input id="f-note" name="note" placeholder="Livery, diversion, why it was canceled…"></div>
           <div class="form-preview" id="f-preview"></div>
         </div>
       </div>

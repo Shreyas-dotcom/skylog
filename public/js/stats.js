@@ -1,7 +1,7 @@
 // Flight enrichment (distances, timezones), aggregate statistics, journeys,
 // achievements and data-health checks. Pure functions, no DOM.
 import { BUILTIN_AIRPORTS, COUNTRIES, ALLIANCES, HELICOPTER_CODES, findAirline } from './airports.js';
-import { flightKey } from './fr24.js';
+import { flightKey, baseKey, STATUSES } from './fr24.js';
 
 export const EARTH_KM = 40075, MOON_KM = 384400, KM_PER_MI = 1.609344;
 const R = 6371.0088, rad = Math.PI / 180;
@@ -107,13 +107,17 @@ export function enrich(db) {
   const out = db.flights.map(f0 => {
     // Flights saved without airline codes (typed as just "Qatar") get them from the airline directory.
     const al = !f0.airlineIata && f0.airline ? findAirline(f0.airline) : null;
-    const f = al ? { ...f0, airlineIata: al.iata, airlineIcao: f0.airlineIcao || al.icao } : f0;
+    let f = al ? { ...f0, airlineIata: al.iata, airlineIcao: f0.airlineIcao || al.icao } : f0;
+    // Canceled/deplaned: lower-cased so a hand-edited "Canceled" still matches; anything unknown stays
+    // a status (not flown) rather than silently counting.
+    if (f.status) f = { ...f, status: String(f.status).toLowerCase() };
     const A = ap(f.from), B = ap(f.to);
     const geo = !A.unknown && !B.unknown;
     const dist = geo ? haversine(A, B) : null;
     const t = flightTimes(f, A, B);
-    let dur = f.duration, durSource = 'logged';
-    if (dur == null && t.tzDur != null) { dur = t.tzDur; durSource = 'timezones'; }
+    let dur = f.status ? null : f.duration, durSource = 'logged';
+    if (f.status) durSource = 'none';
+    else if (dur == null && t.tzDur != null) { dur = t.tzDur; durSource = 'timezones'; }
     if (dur == null && dist != null) { dur = estimateDuration(dist); durSource = 'estimate'; }
     const sortTime = t.depUtc ?? Date.parse(f.date + 'T12:00:00Z');
     const arrUtc = t.arrUtc ?? (dur != null ? sortTime + dur * 60000 : sortTime);
@@ -328,7 +332,18 @@ export function healthCheck(all) {
   for (const [, fs] of keys) if (fs.length > 1)
     add('error', 'duplicate', `Duplicate: ${fs[0].flightNumber || 'flight'} on ${fs[0].date}`, `${fs.length} identical entries for ${fs[0].from} → ${fs[0].to}.`, fs.map(f => f.id), { kind: 'delete', id: fs.at(-1).id, label: 'Delete the extra copy' });
 
-  for (const f of all) {
+  // Same flight logged as both flown and canceled/deplaned: usually one is stale (e.g. merged from an
+  // old backup). Fine to dismiss after a same-day plane swap.
+  const byBase = new Map();
+  for (const f of all) bump(byBase, baseKey(f), () => [], x => x.push(f));
+  for (const [, fs] of byBase) if (fs.some(f => f.status) && fs.some(f => !f.status))
+    add('info', 'flown-and-not', `${fs[0].flightNumber || 'Flight'} ${fs[0].from}→${fs[0].to} on ${fs[0].date}: logged as flown and ${STATUSES[fs.find(f => f.status).status]?.toLowerCase() || 'not flown'}`,
+      'Both entries are kept, but only the flown one counts. If you really flew it after a plane swap, dismiss this; otherwise delete the one that is wrong.', fs.map(f => f.id));
+
+  // Timing and sequence checks only look at flights that happened: a canceled or deplaned entry
+  // legitimately sits next to the rebooked flight on the same route, often with the same number.
+  const flew = all.filter(f => !f.status);
+  for (const f of flew) {
     // Logged duration disagrees with local times + time zones
     if (f.duration != null && f.tzDur != null && Math.abs(f.duration - f.tzDur) > 20)
       add('warn', 'tz-mismatch', `${f.flightNumber || 'Flight'} ${f.from}→${f.to} on ${f.date}: duration doesn't match times`,
@@ -349,8 +364,8 @@ export function healthCheck(all) {
   }
 
   // Sequence checks between consecutive flights
-  for (let i = 1; i < all.length; i++) {
-    const p = all[i - 1], n = all[i];
+  for (let i = 1; i < flew.length; i++) {
+    const p = flew[i - 1], n = flew[i];
     if (p.depUtc == null || n.depUtc == null) continue;
     const gapH = (n.depUtc - p.arrUtc) / 3600000;
     const moved = p.B.metro !== n.A.metro;
@@ -367,12 +382,12 @@ export function healthCheck(all) {
 
   // Same flight number + same direction twice within 2 weeks with no way back: likely a mis-entered return
   const byNum = new Map();
-  for (const f of all) if (f.flightNumber) bump(byNum, f.flightNumber + f.from + f.to, () => [], x => x.push(f));
+  for (const f of flew) if (f.flightNumber) bump(byNum, f.flightNumber + f.from + f.to, () => [], x => x.push(f));
   for (const [, fs] of byNum) for (let i = 1; i < fs.length; i++) {
     const a = fs[i - 1], b = fs[i];
     const days = (b.sortTime - a.sortTime) / DAY;
     if (days < 0.5 || days > 14) continue;
-    const between = all.filter(f => f.sortTime > a.sortTime && f.sortTime < b.sortTime);
+    const between = flew.filter(f => f.sortTime > a.sortTime && f.sortTime < b.sortTime);
     const back = between.some(f => f.A.metro === a.B.metro);
     if (!back)
       add('warn', 'no-return', `${a.flightNumber} ${a.from}→${a.to} logged twice, ${Math.round(days)} days apart`,

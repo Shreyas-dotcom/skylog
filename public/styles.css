@@ -140,6 +140,11 @@ a { color: var(--link); text-decoration: none; }
 .big .s .up { color: #1e88e5; }
 .link-btn { border: 0; background: none; padding: 0; font: inherit; color: #1e6fc2; text-decoration: underline dotted; text-underline-offset: 2px; cursor: pointer; }
 .link-btn:hover { color: var(--ink); }
+/* Canceled / deplaned: listed, dimmed, and tagged; never counted. */
+.nofly-tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; background: #fdecea; color: #b3261e; font-size: 10.5px; font-weight: 900; text-transform: uppercase; letter-spacing: .03em; vertical-align: 1px; }
+tbody tr.nofly td:not(.logo-cell):not(:nth-child(2)) { color: var(--muted); }
+tbody tr.nofly .tail { opacity: .55; filter: grayscale(1); }
+.big .s .link-btn.nofly { color: #b3261e; text-align: left; }
 .up-tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; background: #e3f0fd; color: #1e6fc2; font-size: 10.5px; font-weight: 900; text-transform: uppercase; letter-spacing: .03em; vertical-align: 1px; }
 .replay {
   position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); width: min(560px, calc(100% - 28px));

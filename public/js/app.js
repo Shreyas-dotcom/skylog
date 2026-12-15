@@ -1,5 +1,5 @@
 import { createMap, FREQ, freqColor } from './map.js';
-import { fromFR24CSV, toFR24CSV, SEAT_TYPES, CLASSES, REASONS, flightKey, newId, parseAirline, parseAircraft } from './fr24.js';
+import { fromFR24CSV, toFR24CSV, SEAT_TYPES, CLASSES, REASONS, STATUSES, flightKey, baseKey, newId, parseAirline, parseAircraft } from './fr24.js';
 import { enrich, summarize, healthCheck, byCount, journeys, delayModel, haversine, flightTimes, estimateDuration, EARTH_KM, MOON_KM, KM_PER_MI, HAULS, HAUL_RANGES } from './stats.js';
 import { COUNTRIES, AIRLINES, AIRCRAFT_SIZE, findAirline } from './airports.js';
 import { VAULT_FILE, newSession, seal, openVault, exportSession, importSession, detectRepo, githubStore } from './vault.js';
@@ -18,7 +18,7 @@ const GRAYS = ['#2f2f2f', '#5c5c5c', '#8a8a8a', '#b4b4b4', '#d9d9d9', '#ececec']
 
 const state = {
   db: null, all: [], ap: null, issues: [], issueBy: new Map(),
-  filter: { year: null, airport: null, airline: null, alliance: null, route: null, aircraft: null, q: '' },
+  filter: { year: null, airport: null, airline: null, alliance: null, route: null, aircraft: null, status: null, q: '' },
   page: store.get('page', 'profile'), units: store.get('units', 'km'), mapMode: store.get('mapMode', 'flat'),
   cardMetric: {}, sort: { key: 'sortTime', dir: -1 }, undo: [], healthSev: 'all', delaySort: store.get('delaySort', 'total'), allianceSort: store.get('allianceSort', 'flights'),
   countUpcoming: store.get('countUpcoming', false), mapColor: store.get('mapColor', 'freq'),
@@ -252,18 +252,22 @@ function recompute() {
   // default they aren't counted in stats, records or milestones until they've happened; the
   // "Count upcoming flights" switch adds them in. state.flown is always only flights that happened
   // (for delays and "On this day"); state.past is whatever the totals count.
+  // Canceled and deplaned flights (f.status) are in none of these: they're listed on the Flights page
+  // and counted on their own (state.nofly), but add no flights, distance or time anywhere.
   const today = new Date().toLocaleDateString('en-CA');
-  for (const f of state.all) f.upcoming = f.date > today;
-  state.flown = state.all.filter(f => !f.upcoming);
-  state.past = state.countUpcoming ? state.all : state.flown;
-  state.delayModel = null; // refitted lazily by the Records page
+  for (const f of state.all) f.upcoming = !f.status && f.date > today;
+  state.flown = state.all.filter(f => !f.upcoming && !f.status);
   state.upcoming = state.all.filter(f => f.upcoming);
+  state.past = state.countUpcoming ? state.all.filter(f => !f.status) : state.flown;
+  state.nofly = state.all.filter(f => f.status);
+  state.delayModel = null; // refitted lazily by the Records page
   const dismissed = new Set(state.db.dismissed);
   state.issues = healthCheck(state.all).map(i => ({ ...i, dismissed: dismissed.has(i.id) }));
   state.issueBy = new Map();
   for (const i of state.issues) if (!i.dismissed) for (const id of i.ids) if (!state.issueBy.has(id)) state.issueBy.set(id, i);
   for (const f of state.all) f.search = [f.date, f.flightNumber, f.from, f.to, f.A.label, f.B.label, f.A.countryName, f.B.countryName,
-    f.airline, f.airlineIata, f.aircraft, f.aircraftCode, f.registration, f.note, SEAT_TYPES[f.seatType], CLASSES[f.cls], REASONS[f.reason]].join(' ').toLowerCase();
+    f.airline, f.airlineIata, f.aircraft, f.aircraftCode, f.registration, f.note, SEAT_TYPES[f.seatType], CLASSES[f.cls], REASONS[f.reason],
+    f.status ? STATUSES[f.status] || f.status : ''].join(' ').toLowerCase();
   fillDatalists();
   refresh();
 }
@@ -271,11 +275,11 @@ function recompute() {
 const inYear = f => !state.filter.year || f.year === state.filter.year;
 const byYear = () => state.past.filter(inYear);
 function flightsFiltered() {
-  const { airport, airline, alliance, route, aircraft, q } = state.filter;
+  const { airport, airline, alliance, route, aircraft, status, q } = state.filter;
   const terms = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   return state.all.filter(inYear).filter(f => (!airport || f.from === airport || f.to === airport) && (!airline || f.airline === airline)
     && (!alliance || (f.airline && f.alliance === alliance))
-    && (!route || f.routeKey === route) && (!aircraft || (f.aircraftCode || f.aircraft) === aircraft) && terms.every(t => f.search.includes(t)));
+    && (!status || f.status) && (!route || f.routeKey === route) && (!aircraft || (f.aircraftCode || f.aircraft) === aircraft) && terms.every(t => f.search.includes(t)));
 }
 
 let current = { list: [], s: null };
@@ -417,13 +421,26 @@ function upcomingLine() {
     : 'Upcoming flights are left out of totals until they happen. Click to include them.'}">${state.countUpcoming ? 'counted' : 'not counted'}</button>`;
 }
 
+// "1 canceled · 1 deplaned" (any unrecognised status counts as "not flown").
+function noflySummary(list) {
+  const n = {};
+  for (const f of list) { const k = STATUSES[f.status] ? STATUSES[f.status].toLowerCase() : 'not flown'; n[k] = (n[k] || 0) + 1; }
+  return Object.entries(n).map(([k, c]) => `${c} ${k}`).join(' · ');
+}
+// Under the flight count. Those flights aren't in any total; the link lists them.
+function noflyLine() {
+  const nf = state.nofly.filter(inYear);
+  if (!nf.length) return '';
+  return `<br><button class="link-btn nofly" data-act="show-nofly" data-tip="Flights you were booked on but didn't fly. They're in your log but not in any total. Click to list them.">${noflySummary(nf)} · not counted</button>`;
+}
+
 function renderProfile(list, s) {
   const dom = list.filter(f => f.A.country && f.A.country === f.B.country).length;
   const mins = s.minutes, days = mins / 1440;
   const km = state.units === 'mi' ? s.km / KM_PER_MI : s.km, other = state.units === 'mi' ? s.km : s.km / KM_PER_MI;
   $('#big-stats').innerHTML = `
     <div class="big"><div class="v">${s.count.toLocaleString()}<small>flight${s.count === 1 ? '' : 's'}</small></div>
-      <div class="s"><b>${dom}</b> domestic<br><b>${s.count - dom}</b> international${upcomingLine()}</div></div>
+      <div class="s"><b>${dom}</b> domestic<br><b>${s.count - dom}</b> international${upcomingLine()}${noflyLine()}</div></div>
     <div class="big"><div class="v">${n0(km)}<small>${state.units}</small></div>
       <div class="s"><b>${n0(other)}</b> ${state.units === 'mi' ? 'km' : 'miles'}<br><b>${(s.km / EARTH_KM).toFixed(1)}×</b> around the Earth · <b>${(s.km / MOON_KM).toFixed(2)}×</b> to the Moon</div></div>
     <div class="big"><div class="v">${Math.floor(mins / 60).toLocaleString()}<small>h</small> ${Math.round(mins % 60)}<small>min</small></div>
@@ -610,6 +627,12 @@ const COLS = [
   ['dur', 'Duration', 'r'], ['dist', 'Distance', 'r'], ['airline', 'Airline'], ['aircraft', 'Aircraft'], ['registration', 'Reg'],
   ['seat', 'Seat'], ['cls', 'Class'], ['reason', 'Reason'], ['note', 'Note'],
 ];
+// "12 flights · 9,400 km · 1 not flown": canceled and deplaned entries are listed but not counted.
+function countLine(list) {
+  const flew = list.filter(f => !f.status), nf = list.length - flew.length;
+  if (nf && !flew.length) return `${nf} not flown`;
+  return `${plural(flew.length, 'flight')} · ${dist(flew.reduce((t, f) => t + (f.dist || 0), 0))}${nf ? ` · ${nf} not flown` : ''}`;
+}
 function renderFlights() {
   const list = flightsFiltered();
   const { key, dir } = state.sort;
@@ -624,25 +647,26 @@ function renderFlights() {
   if (f0.alliance) chips.push(['alliance', `Alliance: ${f0.alliance}`]);
   if (f0.route) chips.push(['route', `Route: ${f0.route.replace('–', ' ⇄ ')}`]);
   if (f0.aircraft) chips.push(['aircraft', `Aircraft: ${f0.aircraft}`]);
+  if (f0.status) chips.push(['status', 'Not flown']);
   let lastYear = null;
   const body = rows.map(f => {
     let sep = '';
     if (key === 'sortTime' && f.year !== lastYear) {
       lastYear = f.year;
-      const n = rows.filter(r => r.year === f.year);
-      sep = `<tr class="year-sep"><td colspan="${COLS.length + 1}">${f.year} · ${plural(n.length, 'flight')} · ${dist(n.reduce((t, r) => t + (r.dist || 0), 0))}</td></tr>`;
+      sep = `<tr class="year-sep"><td colspan="${COLS.length + 1}">${f.year} · ${countLine(rows.filter(r => r.year === f.year))}</td></tr>`;
     }
+    const nf = f.status ? STATUSES[f.status] || f.status : '';
     const iss = state.issueBy.get(f.id);
     const seat = [f.seat, SEAT_TYPES[f.seatType]].filter(Boolean).join(' · ');
-    return sep + `<tr data-act="edit" data-id="${f.id}" data-route="${f.routeKey}">
+    return sep + `<tr data-act="edit" data-id="${f.id}" data-route="${f.routeKey}" ${nf ? 'class="nofly"' : ''}>
       <td class="logo-cell">${flightLogo(f)}</td>
-      <td class="num">${f.date}${f.upcoming ? ' <span class="up-tag">Upcoming</span>' : ''}${iss ? `<span class="flag-dot" style="background:${sevColor[iss.severity]}" data-tip="${esc(iss.title)}<div class='t-sub'>See Data check</div>"></span>` : ''}</td>
+      <td class="num">${f.date}${f.upcoming ? ' <span class="up-tag">Upcoming</span>' : ''}${nf ? ` <span class="nofly-tag" data-tip="Didn't fly · not counted in any total">${esc(nf)}</span>` : ''}${iss ? `<span class="flag-dot" style="background:${sevColor[iss.severity]}" data-tip="${esc(iss.title)}<div class='t-sub'>See Data check</div>"></span>` : ''}</td>
       <td class="mono">${esc(f.flightNumber)}</td>
       <td data-tip="${esc(f.A.label)}"><b>${f.from}</b> <span class="muted">${esc(f.A.city)}</span></td>
       <td data-tip="${esc(f.B.label)}"><b>${f.to}</b> <span class="muted">${esc(f.B.city)}</span></td>
       <td class="num">${f.depTime || ''}</td><td class="num">${f.arrTime || ''}</td>
-      <td class="r num ${f.durSource !== 'logged' ? 'est' : ''}" ${f.durSource !== 'logged' ? `data-tip="${f.durSource === 'timezones' ? 'Computed from times &amp; time zones' : 'Estimated from distance'}"` : ''}>${f.durSource === 'estimate' ? '~' : ''}${dur(f.dur)}</td>
-      <td class="r num">${dist(f.dist)}</td>
+      ${nf ? '<td class="r num est">—</td>' : `<td class="r num ${f.durSource !== 'logged' ? 'est' : ''}" ${f.durSource !== 'logged' ? `data-tip="${f.durSource === 'timezones' ? 'Computed from times &amp; time zones' : 'Estimated from distance'}"` : ''}>${f.durSource === 'estimate' ? '~' : ''}${dur(f.dur)}</td>`}
+      <td class="r num">${nf && f.dist != null ? `<s class="est" data-tip="Not counted: didn't fly">${dist(f.dist)}</s>` : dist(f.dist)}</td>
       <td>${esc(f.airline)}</td><td data-tip="${esc(f.aircraftCode)}">${esc(f.aircraft)}</td>
       <td class="mono">${esc(f.registration)}</td><td>${esc(seat)}</td><td>${CLASSES[f.cls] || ''}</td><td>${REASONS[f.reason] || ''}</td>
       <td class="muted">${esc(f.note)}</td></tr>`;
@@ -653,7 +677,7 @@ function renderFlights() {
       <input class="search" id="search" type="search" placeholder="Search flights, airports, tails…" value="${esc(state.filter.q)}">
       <select data-year aria-label="Year"></select>
       ${chips.map(([k, l]) => `<span class="chipf">${esc(l)}<button data-act="unfilter" data-v="${k}" aria-label="Remove filter">✕</button></span>`).join('')}
-      <span class="muted">${plural(list.length, 'flight')} · ${dist(list.reduce((t, f) => t + (f.dist || 0), 0))}</span>
+      <span class="muted">${countLine(list)}</span>
       <div class="spacer"></div><span class="muted">Click a row to edit · <kbd>N</kbd> new · <kbd>/</kbd> search</span></div>
     <div class="table-wrap"><table><thead><tr><th class="logo-cell" aria-label="Airline logo"></th>${COLS.map(([k, l, c]) => `<th class="${c || ''} ${key === k ? 'sorted' + (dir > 0 ? ' asc' : '') : ''}" data-act="sort" data-v="${k}">${l}</th>`).join('')}</tr></thead>
     <tbody>${body || `<tr><td colspan="${COLS.length + 1}" class="empty">No flights match.</td></tr>`}</tbody></table></div>`;
@@ -680,7 +704,11 @@ function renderRecords(list, s) {
   const page = $('#page-records');
   const bar = `<div class="toolbar"><select data-year aria-label="Year"></select>
     <span class="muted">${state.filter.year ? `Records for ${state.filter.year}` : 'All-time records'} · click a record to open the flight</span></div>`;
-  if (!list.length) { page.innerHTML = bar + '<div class="empty">No flights in this period.</div>'; renderYearSelect(); return; }
+  if (!list.length) {
+    const nf = state.nofly.filter(inYear);
+    page.innerHTML = bar + `<div class="empty">No flights in this period.${nf.length ? ` (${noflySummary(nf)}: not counted.)` : ''}</div>`;
+    renderYearSelect(); return;
+  }
 
   const maxBy = (arr, fn) => arr.reduce((b, f) => fn(f) > fn(b) ? f : b, arr[0]);
   const minBy = (arr, fn) => arr.reduce((b, f) => fn(f) < fn(b) ? f : b, arr[0]);
@@ -748,6 +776,10 @@ function renderRecords(list, s) {
     const gap = Math.round((b.depUtc - a.arrUtc) / 60000);
     if (gap > 0 && gap < 15 * 60) conns.push({ a, b, gap });
   }
+  // Flights you didn't fly this period (canceled or deplaned), with the most recent one.
+  const nofly = state.nofly.filter(inYear), lastNofly = nofly.at(-1);
+  const noflyRec = lastNofly && { k: "Didn't fly", f: lastNofly, logo: flightLogo(lastNofly, 'lg'), v: `${nofly.length}<small>${nofly.length === 1 ? 'flight' : 'flights'}</small>`,
+    d: `${noflySummary(nofly)} · last: ${esc(fname(lastNofly))} ${lastNofly.from} → ${lastNofly.to}, ${date(lastNofly.date)}` };
   const tightest = conns.length ? minBy(conns, c => c.gap) : null, longestLay = conns.length ? maxBy(conns, c => c.gap) : null;
   const connText = c => `at ${c.a.to === c.b.from ? c.a.to : `${c.a.to} → ${c.b.from}`} · ${esc(fname(c.a))} then ${esc(fname(c.b))} · ${date(c.b.date)}`;
   // Busiest connecting airport: where you changed planes most (airport you landed at).
@@ -835,6 +867,7 @@ function renderRecords(list, s) {
       topHub && { k: 'Busiest connecting airport', v: topHub.code, d: `${plural(topHub.n, 'connection')} · ${durTxt(Math.round(topHub.mins / topHub.n))} average layover · ${esc(topHub.ap.label)}`, filter: ['airport', topHub.code] },
       tightest && { k: 'Shortest connection', f: tightest.b, logo: flightLogo(tightest.b, 'lg'), v: durTxt(tightest.gap), d: connText(tightest) },
       longestLay && longestLay !== tightest && { k: 'Longest layover', f: longestLay.b, logo: flightLogo(longestLay.b, 'lg'), v: durTxt(longestLay.gap), d: connText(longestLay) },
+      noflyRec,
     ]],
     ['Calendar', 's-purple', [
       thisDay.length ? { k: `On this day · ${todayLabel}`, f: thisDay[0], logo: flightLogo(thisDay[0], 'lg'), v: plural(thisDay.length, 'flight'),
@@ -948,7 +981,7 @@ function renderRecords(list, s) {
 
 // ---------- data check page
 function renderCheck() {
-  const all = state.all, n = all.length;
+  const all = state.all, flew = all.filter(f => !f.status), n = flew.length;
   const fields = [
     ['Departure & arrival times', f => f.depTime && f.arrTime && !(f.depTime === '00:00' && f.arrTime === '00:00')],
     ['Airline', f => f.airline], ['Aircraft type', f => f.aircraft || f.aircraftCode], ['Registration', f => f.registration],
@@ -966,7 +999,7 @@ function renderCheck() {
     <div class="card" style="padding:16px 18px;margin-bottom:16px">
       <div class="section-h" style="margin-top:0">Logbook completeness</div>
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px 24px">
-      ${fields.map(([l, fn]) => { const c = all.filter(fn).length; return `<div><div style="display:flex;justify-content:space-between;font-size:13px"><span>${l}</span><b>${pct(c, n)}%</b></div>
+      ${fields.map(([l, fn]) => { const c = flew.filter(fn).length; return `<div><div style="display:flex;justify-content:space-between;font-size:13px"><span>${l}</span><b>${pct(c, n)}%</b></div>
         <div style="height:6px;background:var(--line);border-radius:3px;margin-top:4px;overflow:hidden"><i style="display:block;height:100%;width:${pct(c, n)}%;background:var(--teal-1)"></i></div></div>`; }).join('')}
       </div></div>
     <div class="card">
@@ -1001,6 +1034,7 @@ document.addEventListener('click', e => {
       break;
     case 'delay-sort': state.delaySort = v; store.set('delaySort', v); renderRecords(current.list, current.s); break;
     case 'toggle-upcoming': toggleUpcoming(); break;
+    case 'show-nofly': Object.assign(state.filter, { airport: null, airline: null, alliance: null, route: null, aircraft: null, q: '', status: 'nofly' }); go('flights'); break;
     case 'alliance-sort': state.allianceSort = v; store.set('allianceSort', v); renderRecords(current.list, current.s); break;
     case 'rec-filter': state.filter[el.dataset.k] = v; go('flights'); break;
     case 'year-pick': setFilter({ year: state.filter.year === +v ? null : +v }); break;
@@ -1123,6 +1157,7 @@ sform.addEventListener('submit', async e => {
 const dlg = $('#dlg-flight'), form = $('#flight-form');
 const opts = obj => Object.entries(obj).map(([k, v]) => `<option value="${k}">${v || '—'}</option>`).join('');
 $('#f-seattype').innerHTML = opts(SEAT_TYPES); $('#f-cls').innerHTML = opts(CLASSES); $('#f-reason').innerHTML = opts(REASONS);
+$('#f-status').innerHTML = Object.entries(STATUSES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
 let editing = null;
 
 function fillDatalists() {
@@ -1168,6 +1203,7 @@ function openFlight(id, patch = null) {
   form.aircraft.value = v.aircraft ? `${v.aircraft} (${v.aircraftCode || ''})` : '';
   form.registration.value = v.registration || ''; form.seat.value = v.seat || '';
   form.seatType.value = v.seatType || 0; form.cls.value = v.cls || 0; form.reason.value = v.reason || 0; form.note.value = v.note || '';
+  form.status.value = v.status in STATUSES ? v.status : '';
   $('#f-delete').classList.toggle('hidden', !f);
   updatePreview();
   dlg.showModal();
@@ -1190,6 +1226,7 @@ function updatePreview() {
     }
   }
   $('#f-preview').innerHTML = bits.join('<span class="muted">·</span>') || '<span class="muted">Pick airports to see distance and expected duration.</span>';
+  $('#h-status').textContent = form.status.value ? 'Kept in your log, not counted in totals' : '';
   const d = parseDur(form.duration.value);
   const h = $('#h-dur');
   if (Number.isNaN(d)) h.textContent = 'Use h:mm, e.g. 12:09';
@@ -1215,16 +1252,19 @@ function readForm() {
     aircraft: ac.name, aircraftCode: ac.code || knownAc?.aircraftCode || '',
     registration: form.registration.value.trim().toUpperCase(), seat: form.seat.value.trim().toUpperCase(),
     seatType: +form.seatType.value, cls: +form.cls.value, reason: +form.reason.value, note: form.note.value.trim(),
+    status: form.status.value,
   };
 }
 function saveForm() {
   if (!form.reportValidity()) return null;
   const v = readForm();
   if (v.from === v.to) { toast('From and To are the same airport'); return null; }
-  if (editing) commit(db => Object.assign(db.flights.find(f => f.id === editing), v), `Saved ${v.flightNumber || 'flight'} ${v.from}→${v.to}`);
+  // A flown flight is stored without a status field, as flights always were.
+  const tidy = f => { if (!f.status) delete f.status; return f; };
+  if (editing) commit(db => tidy(Object.assign(db.flights.find(f => f.id === editing), v)), `Saved ${v.flightNumber || 'flight'} ${v.from}→${v.to}`);
   else {
     const dup = state.db.flights.some(f => flightKey(f) === flightKey(v));
-    commit(db => db.flights.push({ id: newId(), ...v }), `${dup ? 'Added (possible duplicate)' : 'Added'} ${v.flightNumber || 'flight'} ${v.from}→${v.to}`);
+    commit(db => db.flights.push(tidy({ id: newId(), ...v })), `${dup ? 'Added (possible duplicate)' : 'Added'} ${v.flightNumber || 'flight'} ${v.from}→${v.to}`);
   }
   return v;
 }
@@ -1263,8 +1303,8 @@ async function readImport(file) {
   const sum = $('#import-summary'); sum.classList.remove('hidden');
   try {
     const p = parseImport(await file.text(), file.name);
-    const have = new Set(state.db.flights.map(flightKey));
-    p.fresh = p.flights.filter(f => !have.has(flightKey(f)));
+    const have = new Set(state.db.flights.map(baseKey));
+    p.fresh = p.flights.filter(f => !have.has(baseKey(f)));
     const unknown = [...new Set(p.flights.flatMap(f => [f.from, f.to]))].filter(c => state.ap(c).unknown && !p.extra.customAirports?.[c]);
     pending = p;
     sum.innerHTML = `<b>${esc(file.name)}</b>: ${plural(p.flights.length, 'flight')} found. <b>${p.fresh.length}</b> new, ${p.flights.length - p.fresh.length} already in your log.
